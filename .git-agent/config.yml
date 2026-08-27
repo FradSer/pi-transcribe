@@ -1,0 +1,7 @@
+scopes:
+    - name: cat
+      description: manages model metadata and catalog definitions in catalog/; does not cover runtime logic or UI
+    - name: scripts
+      description: utility and automation tools located in scripts/; does not cover core application logic or testing frameworks
+    - name: src
+      description: core application logic, audio processing, and transcription services in src/; does not cover catalog metadata or build scripts

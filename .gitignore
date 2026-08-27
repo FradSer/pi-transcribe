@@ -32,3 +32,10 @@ report.[0-9]_.[0-9]_.[0-9]_.[0-9]_.json
 
 # Finder (MacOS) folder config
 .DS_Store
+
+# git-agent generated files (never track)
+.git-agent/graph.db
+*.db-shm
+*.db-wal
+*.db-journal
+.git-agent/config.local.yml

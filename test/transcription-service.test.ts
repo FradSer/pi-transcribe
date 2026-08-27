@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { settingsForOnline } from "../src/settings.js";
 import type { TranscribeSettings } from "../src/settings.js";
 import { TranscriptionService } from "../src/transcription-service.js";
 import type {
@@ -97,6 +98,28 @@ function createHarness(blockedIds: readonly number[] = []): {
     },
   };
 }
+
+test("settings-aware factories dispatch online settings without a model path", async () => {
+  let received: TranscribeSettings | undefined;
+  const service = new TranscriptionService({
+    createBackend(settings) {
+      received = settings;
+      return {
+        async prepare() {},
+        async transcribe() {
+          return "online result";
+        },
+        async dispose() {},
+      };
+    },
+  });
+
+  const configured = settingsForOnline({ model: "test-transcribe" });
+  assert.equal(await service.transcribeFile(configured, pcm(1)), "online result");
+  assert.equal(received?.backend.type, "online");
+  assert.equal("model" in received!, false);
+  await service.shutdown();
+});
 
 test("queued jobs sharing a model load it once", async () => {
   const harness = createHarness([1]);

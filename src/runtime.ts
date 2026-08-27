@@ -8,7 +8,11 @@ import { existsSync } from "node:fs";
 import { CAPTURE_SAMPLE_RATE } from "./audio-constants.js";
 import type { MicrophoneCapture } from "./audio.js";
 import { PcmChunker } from "./pcm-chunker.js";
-import type { TranscribeSettings } from "./settings.js";
+import {
+  isLocalSettings,
+  isOnlineSettings,
+  type TranscribeSettings,
+} from "./settings.js";
 import { displayShortcut } from "./shortcut-core.js";
 import {
   TranscriptionService,
@@ -18,6 +22,7 @@ import type { RecordingMeter } from "./visualizer.js";
 
 type ActiveRecording = {
   capture: MicrophoneCapture;
+  settings: TranscribeSettings;
   reservation: DictationReservation;
   chunker: PcmChunker;
   meter: RecordingMeter;
@@ -45,9 +50,12 @@ function captureErrorMessage(error: unknown): string {
   return `Microphone capture failed: ${message}${permissionHelp}`;
 }
 
-function transcriptionErrorMessage(error: unknown): string {
+function transcriptionErrorMessage(error: unknown, configured?: TranscribeSettings): string {
   const message = error instanceof Error ? error.message : String(error);
-  return `Local transcription failed: ${message}`;
+  const prefix = configured && isOnlineSettings(configured)
+    ? "Online transcription failed"
+    : "Local transcription failed";
+  return message.startsWith(`${prefix}:`) ? message : `${prefix}: ${message}`;
 }
 
 export function createPiTranscribeRuntime(
@@ -108,7 +116,7 @@ export function createPiTranscribeRuntime(
       preferredLanguages: previous.preferredLanguages,
       transcriptionLanguage: previous.transcriptionLanguage,
       chineseOutput: previous.chineseOutput,
-      currentModelId: previous.model.id,
+      currentModelId: isLocalSettings(previous) ? previous.model.id : undefined,
       microphone: previous.microphone,
       continueAfterSelection: true,
     });
@@ -125,10 +133,10 @@ export function createPiTranscribeRuntime(
       ctx.ui.notify(settingsReadWarning, "warning");
     }
 
-    if (settings && existsSync(settings.model.path)) return settings;
+    if (settings && (!isLocalSettings(settings) || existsSync(settings.model.path))) return settings;
 
     const previous = settings;
-    if (settings) {
+    if (settings && isLocalSettings(settings)) {
       ctx.ui.notify(
         `Configured model file is missing: ${settings.model.path}. Choose a model again; nothing will be downloaded without confirmation.`,
         "warning",
@@ -152,15 +160,15 @@ export function createPiTranscribeRuntime(
     await loadSettingsOnce();
     if (settingsReadWarning) {
       throw new Error(
-        `${settingsReadWarning} Ask the user to run /transcribe in Pi's interactive TUI to configure a local model, then retry transcribe_file.`,
+        `${settingsReadWarning} Ask the user to run /transcribe in Pi's interactive TUI to configure a transcription backend, then retry transcribe_file.`,
       );
     }
     if (!settings) {
       throw new Error(
-        "pi-transcribe is not configured. Ask the user to run /transcribe in Pi's interactive TUI once to choose and download a local model, then retry transcribe_file.",
+        "pi-transcribe is not configured. Ask the user to run /transcribe in Pi's interactive TUI once to choose a local or online transcription backend, then retry transcribe_file.",
       );
     }
-    if (!existsSync(settings.model.path)) {
+    if (isLocalSettings(settings) && !existsSync(settings.model.path)) {
       throw new Error(
         `The configured transcription model is missing: ${settings.model.path}. Ask the user to run /transcribe and choose a model again, then retry transcribe_file.`,
       );
@@ -248,7 +256,7 @@ export function createPiTranscribeRuntime(
         }
       } catch (error) {
         if (!controller.signal.aborted) {
-          ctx.ui.notify(transcriptionErrorMessage(error), "error");
+          ctx.ui.notify(transcriptionErrorMessage(error, active.settings), "error");
         }
       } finally {
         if (transcriptionAbort === controller) transcriptionAbort = undefined;
@@ -293,7 +301,7 @@ export function createPiTranscribeRuntime(
     try {
       reservation = transcriptionService.reserveDictation(configured);
     } catch (error) {
-      ctx.ui.notify(transcriptionErrorMessage(error), "error");
+      ctx.ui.notify(transcriptionErrorMessage(error, configured), "error");
       return;
     }
     const chunker = new PcmChunker((chunk) => reservation.feed(chunk));
@@ -319,7 +327,13 @@ export function createPiTranscribeRuntime(
       }
       return;
     }
-    const active: ActiveRecording = { capture, reservation, chunker, meter };
+    const active: ActiveRecording = {
+      capture,
+      settings: configured,
+      reservation,
+      chunker,
+      meter,
+    };
     try {
       meter.start(ctx);
       recording = active;

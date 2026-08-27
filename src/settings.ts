@@ -12,6 +12,11 @@ import { DEFAULT_SHORTCUT, normalizeShortcut } from "./shortcut-core.js";
 
 const SETTINGS_VERSION = 1;
 
+export const DEFAULT_ONLINE_PROVIDER = "openai" as const;
+export const DEFAULT_ONLINE_MODEL = "gpt-4o-mini-transcribe";
+export const DEFAULT_ONLINE_BASE_URL = "https://api.openai.com/v1";
+export const DEFAULT_ONLINE_API_KEY_ENV = "OPENAI_API_KEY";
+
 export type MicrophoneSetting =
   | { type: "system-default" }
   | { type: "device"; name: string; occurrence: number };
@@ -31,20 +36,35 @@ function defaultChineseOutput(): ChineseOutput {
 /** "auto" asks a capable model to detect the language; otherwise this is a language code. */
 export type TranscriptionLanguage = string;
 
-export type TranscribeSettings = {
+export type CommonTranscribeSettings = {
   version: 1;
-  backend: { type: "transcribe-cpp" };
   shortcut: string;
   preferredLanguages: string[];
   transcriptionLanguage: TranscriptionLanguage;
   chineseOutput: ChineseOutput;
   microphone: MicrophoneSetting;
+};
+
+export type LocalTranscribeSettings = CommonTranscribeSettings & {
+  backend: { type: "transcribe-cpp" };
   model: {
     source: "catalog";
     id: string;
     path: string;
   };
 };
+
+export type OnlineTranscribeSettings = CommonTranscribeSettings & {
+  backend: {
+    type: "online";
+    provider: "openai";
+    model: string;
+    baseUrl: string;
+    apiKeyEnv: string;
+  };
+};
+
+export type TranscribeSettings = LocalTranscribeSettings | OnlineTranscribeSettings;
 
 type SettingsReadResult = {
   settings?: TranscribeSettings;
@@ -90,6 +110,34 @@ function validateMicrophone(value: unknown): MicrophoneSetting | undefined {
   return { type: "device", name: value.name, occurrence: value.occurrence as number };
 }
 
+function normalizeOnlineBaseUrl(value: unknown): string | undefined {
+  if (typeof value !== "string" || !value.trim()) return undefined;
+  let url: URL;
+  try {
+    url = new URL(value);
+  } catch {
+    return undefined;
+  }
+  if ((url.protocol !== "https:" && url.protocol !== "http:") || url.username || url.password) {
+    return undefined;
+  }
+  if (url.hash || url.search) return undefined;
+  return url.toString().replace(/\/+$/, "");
+}
+
+function normalizeApiKeyEnv(value: unknown): string | undefined {
+  if (typeof value !== "string" || !/^[A-Za-z_][A-Za-z0-9_]*$/.test(value)) return undefined;
+  return value;
+}
+
+export function isLocalSettings(settings: TranscribeSettings): settings is LocalTranscribeSettings {
+  return settings.backend.type === "transcribe-cpp";
+}
+
+export function isOnlineSettings(settings: TranscribeSettings): settings is OnlineTranscribeSettings {
+  return settings.backend.type === "online";
+}
+
 function defaultTranscriptionLanguage(
   model: CatalogModel,
   preferredLanguages: readonly string[] = [],
@@ -120,19 +168,54 @@ export function transcriptionLanguageForModel(
 
 function validateSettings(value: unknown): TranscribeSettings | undefined {
   if (!isObject(value) || value.version !== SETTINGS_VERSION) return undefined;
-  if (!isObject(value.backend) || value.backend.type !== "transcribe-cpp") return undefined;
   const shortcut =
     typeof value.shortcut === "string" ? normalizeShortcut(value.shortcut) : undefined;
   if (!shortcut) return undefined;
+
+  const preferredLanguages = normalizeLanguages(value.preferredLanguages);
+  const microphone = validateMicrophone(value.microphone);
+  if (!preferredLanguages || !microphone) return undefined;
+
+  if (isObject(value.backend) && value.backend.type === "online") {
+    const backendKeys = Object.keys(value.backend).sort().join(",");
+    if (backendKeys !== "apiKeyEnv,baseUrl,model,provider,type") return undefined;
+    if (
+      value.backend.provider !== DEFAULT_ONLINE_PROVIDER ||
+      typeof value.backend.model !== "string" ||
+      !value.backend.model.trim() ||
+      "model" in value
+    ) {
+      return undefined;
+    }
+    const baseUrl = normalizeOnlineBaseUrl(value.backend.baseUrl);
+    const apiKeyEnv = normalizeApiKeyEnv(value.backend.apiKeyEnv);
+    if (!baseUrl || !apiKeyEnv) return undefined;
+    return {
+      version: SETTINGS_VERSION,
+      backend: {
+        type: "online",
+        provider: "openai",
+        model: value.backend.model.trim(),
+        baseUrl,
+        apiKeyEnv,
+      },
+      shortcut,
+      preferredLanguages,
+      transcriptionLanguage:
+        typeof value.transcriptionLanguage === "string" && value.transcriptionLanguage.trim()
+          ? value.transcriptionLanguage.trim()
+          : "auto",
+      chineseOutput: validateChineseOutput(value.chineseOutput),
+      microphone,
+    };
+  }
+
+  if (!isObject(value.backend) || value.backend.type !== "transcribe-cpp") return undefined;
   if (!isObject(value.model) || value.model.source !== "catalog") return undefined;
   if (typeof value.model.id !== "string") return undefined;
   const model = getCatalogModel(value.model.id);
   if (!model) return undefined;
   if (typeof value.model.path !== "string" || value.model.path.length === 0) return undefined;
-
-  const preferredLanguages = normalizeLanguages(value.preferredLanguages);
-  const microphone = validateMicrophone(value.microphone);
-  if (!preferredLanguages || !microphone) return undefined;
 
   return {
     version: SETTINGS_VERSION,
@@ -183,7 +266,7 @@ export async function writeSettings(settings: TranscribeSettings): Promise<void>
   }
 }
 
-type ModelSettingsOptions = {
+type CommonSettingsOptions = {
   shortcut?: string;
   preferredLanguages?: readonly string[];
   transcriptionLanguage?: TranscriptionLanguage;
@@ -191,11 +274,13 @@ type ModelSettingsOptions = {
   microphone?: MicrophoneSetting;
 };
 
+type ModelSettingsOptions = CommonSettingsOptions;
+
 export function settingsForModel(
   modelId: string,
   modelPath: string,
   options: ModelSettingsOptions = {},
-): TranscribeSettings {
+): LocalTranscribeSettings {
   const model = getCatalogModel(modelId);
   if (!model) throw new Error(`Unknown catalog model: ${modelId}`);
   const preferredLanguages = [
@@ -214,5 +299,41 @@ export function settingsForModel(
     chineseOutput: options.chineseOutput ?? defaultChineseOutput(),
     microphone: { ...(options.microphone ?? DEFAULT_MICROPHONE) },
     model: { source: "catalog", id: modelId, path: modelPath },
+  };
+}
+
+export type OnlineSettingsOptions = CommonSettingsOptions & {
+  provider?: "openai";
+  model?: string;
+  baseUrl?: string;
+  apiKeyEnv?: string;
+};
+
+export function settingsForOnline(options: OnlineSettingsOptions = {}): OnlineTranscribeSettings {
+  const preferredLanguages = [
+    ...new Set((options.preferredLanguages ?? ["en"]).map(canonicalLanguage)),
+  ];
+  const model = options.model?.trim() || DEFAULT_ONLINE_MODEL;
+  const baseUrl = normalizeOnlineBaseUrl(options.baseUrl ?? DEFAULT_ONLINE_BASE_URL);
+  const apiKeyEnv = normalizeApiKeyEnv(options.apiKeyEnv ?? DEFAULT_ONLINE_API_KEY_ENV);
+  if (!baseUrl) throw new Error(`Invalid online transcription base URL: ${options.baseUrl}`);
+  if (!apiKeyEnv) throw new Error(`Invalid online transcription API key environment variable: ${options.apiKeyEnv}`);
+  if (options.provider && options.provider !== DEFAULT_ONLINE_PROVIDER) {
+    throw new Error(`Unsupported online transcription provider: ${options.provider}`);
+  }
+  return {
+    version: SETTINGS_VERSION,
+    backend: {
+      type: "online",
+      provider: DEFAULT_ONLINE_PROVIDER,
+      model,
+      baseUrl,
+      apiKeyEnv,
+    },
+    shortcut: options.shortcut ?? DEFAULT_SHORTCUT,
+    preferredLanguages,
+    transcriptionLanguage: options.transcriptionLanguage?.trim() || "auto",
+    chineseOutput: options.chineseOutput ?? defaultChineseOutput(),
+    microphone: { ...(options.microphone ?? DEFAULT_MICROPHONE) },
   };
 }

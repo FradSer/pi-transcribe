@@ -10,10 +10,15 @@ import {
 } from "./models.js";
 import {
   DEFAULT_MICROPHONE,
+  DEFAULT_ONLINE_API_KEY_ENV,
+  DEFAULT_ONLINE_BASE_URL,
+  DEFAULT_ONLINE_MODEL,
   settingsForModel,
+  settingsForOnline,
   writeSettings,
   type ChineseOutput,
   type MicrophoneSetting,
+  type OnlineTranscribeSettings,
   type TranscribeSettings,
   type TranscriptionLanguage,
 } from "./settings.js";
@@ -35,6 +40,66 @@ type ModelSelectionOptions = {
   onPreferredLanguagesChange?: (languages: string[]) => Promise<void>;
   continueAfterSelection?: boolean;
 };
+
+async function chooseBackend(ctx: ExtensionContext): Promise<"local" | "online" | undefined> {
+  const selected = await ctx.ui.select("Transcription backend", [
+    "Local transcription (on this device)",
+    "Online transcription (OpenAI-compatible)",
+  ]);
+  if (selected === "Local transcription (on this device)") return "local";
+  if (selected === "Online transcription (OpenAI-compatible)") return "online";
+  return undefined;
+}
+
+async function configureOnline(
+  ctx: ExtensionContext,
+  options: ModelSelectionOptions,
+): Promise<OnlineTranscribeSettings | undefined> {
+  let current: OnlineTranscribeSettings;
+  try {
+    current = settingsForOnline({
+      shortcut: options.shortcut,
+      preferredLanguages: options.preferredLanguages,
+      transcriptionLanguage: options.transcriptionLanguage,
+      chineseOutput: options.chineseOutput,
+      microphone: options.microphone,
+    });
+  } catch (error) {
+    ctx.ui.notify(error instanceof Error ? error.message : String(error), "error");
+    return undefined;
+  }
+
+  const baseUrl = await ctx.ui.input("Online transcription base URL", DEFAULT_ONLINE_BASE_URL);
+  if (!baseUrl?.trim()) return undefined;
+  const model = await ctx.ui.input("Online transcription model", DEFAULT_ONLINE_MODEL);
+  if (!model?.trim()) return undefined;
+  const apiKeyEnv = await ctx.ui.input(
+    "API key environment variable (the key itself is never saved)",
+    DEFAULT_ONLINE_API_KEY_ENV,
+  );
+  if (!apiKeyEnv?.trim()) return undefined;
+
+  try {
+    const configured = settingsForOnline({
+      shortcut: current.shortcut,
+      preferredLanguages: current.preferredLanguages,
+      transcriptionLanguage: current.transcriptionLanguage,
+      chineseOutput: current.chineseOutput,
+      microphone: current.microphone,
+      baseUrl,
+      model,
+      apiKeyEnv,
+    });
+    await writeSettings(configured);
+    return configured;
+  } catch (error) {
+    ctx.ui.notify(
+      `Could not save online settings: ${error instanceof Error ? error.message : String(error)}`,
+      "error",
+    );
+    return undefined;
+  }
+}
 
 export async function runModelSelection(
   ctx: ExtensionContext,
@@ -156,6 +221,16 @@ export async function runOnboarding(
     // selection to be kept in, so only Continue advances.
     if (!chosen?.confirmed) return undefined;
     languages = chosen.languages;
+    const backend = await chooseBackend(ctx);
+    if (!backend) return undefined;
+    if (backend === "online") {
+      const configured = await configureOnline(ctx, {
+        shortcut,
+        preferredLanguages: languages,
+      });
+      if (configured) return configured;
+      continue;
+    }
     const configured = await runModelSelection(ctx, {
       shortcut,
       preferredLanguages: languages,

@@ -11,7 +11,7 @@ import { tmpdir } from "node:os";
 import { basename, join, resolve } from "node:path";
 import { Type } from "typebox";
 import { AsyncLimiter } from "./async-limiter.js";
-import type { TranscribeSettings } from "./settings.js";
+import { isLocalSettings, type TranscribeSettings } from "./settings.js";
 import type { TranscriptionService } from "./transcription-service.js";
 
 const CONTEXT_LINE_LENGTH = 1_000;
@@ -30,6 +30,14 @@ type FileTranscriptionOptions = {
   getSettings: () => Promise<TranscribeSettings>;
   getService: () => Promise<TranscriptionService>;
 };
+
+function configuredModelId(settings: TranscribeSettings): string {
+  return isLocalSettings(settings) ? settings.model.id : settings.backend.model;
+}
+
+function backendLabel(settings: TranscribeSettings): string {
+  return isLocalSettings(settings) ? "local transcription" : `online model ${settings.backend.model}`;
+}
 
 export type FileTranscriptionController = {
   shutdown(): Promise<void>;
@@ -83,8 +91,8 @@ export function registerFileTranscriptionTool(
   pi.registerTool({
     name: "transcribe_file",
     label: "Transcribe File",
-    description: `Transcribe speech from a local audio or video file using pi-transcribe's configured local model. Requires the ffmpeg executable on PATH (or PI_TRANSCRIBE_FFMPEG_PATH). Output is truncated to ${DEFAULT_MAX_LINES} lines or ${formatSize(DEFAULT_MAX_BYTES)}; a complete transcript is saved to a temporary file when needed.`,
-    promptSnippet: "Transcribe speech from local audio or video files with a local model",
+    description: `Transcribe speech from a local audio or video file using pi-transcribe's configured transcription backend. Requires the ffmpeg executable on PATH (or PI_TRANSCRIBE_FFMPEG_PATH). Output is truncated to ${DEFAULT_MAX_LINES} lines or ${formatSize(DEFAULT_MAX_BYTES)}; a complete transcript is saved to a temporary file when needed.`,
+    promptSnippet: "Transcribe speech from local audio or video files with the configured backend",
     promptGuidelines: [
       "Use transcribe_file when speech in a local audio or video file needs to be read, analyzed, or transcribed.",
       "transcribe_file automatically queues model work, with interactive dictation taking priority over queued files.",
@@ -120,7 +128,7 @@ export function registerFileTranscriptionTool(
           if (fileOperations.saturated) {
             onUpdate?.({
               content: [{ type: "text", text: "Waiting for file transcription capacity…" }],
-              details: { inputPath, modelId: configured.model.id, seconds: 0 },
+              details: { inputPath, modelId: configuredModelId(configured), seconds: 0 },
             });
           }
 
@@ -128,13 +136,13 @@ export function registerFileTranscriptionTool(
             if (fileDecoders.saturated) {
               onUpdate?.({
                 content: [{ type: "text", text: `Waiting to decode ${basename(inputPath)}…` }],
-                details: { inputPath, modelId: configured.model.id, seconds: 0 },
+                details: { inputPath, modelId: configuredModelId(configured), seconds: 0 },
               });
             }
             const audio = await fileDecoders.run(async () => {
               onUpdate?.({
                 content: [{ type: "text", text: `Decoding ${basename(inputPath)} with FFmpeg…` }],
-                details: { inputPath, modelId: configured.model.id, seconds: 0 },
+                details: { inputPath, modelId: configuredModelId(configured), seconds: 0 },
               });
               const { decodeFileAudio } = await import("./file-audio.js");
               return decodeFileAudio(inputPath, operationSignal);
@@ -144,12 +152,12 @@ export function registerFileTranscriptionTool(
               content: [
                 {
                   type: "text",
-                  text: `Queued ${audio.seconds.toFixed(1)}s from ${basename(inputPath)} for local transcription…`,
+                  text: `Queued ${audio.seconds.toFixed(1)}s from ${basename(inputPath)} for ${backendLabel(configured)}…`,
                 },
               ],
               details: {
                 inputPath,
-                modelId: configured.model.id,
+                modelId: configuredModelId(configured),
                 seconds: audio.seconds,
               },
             });
@@ -160,7 +168,7 @@ export function registerFileTranscriptionTool(
             );
             const details: FileTranscriptionDetails = {
               inputPath,
-              modelId: configured.model.id,
+              modelId: configuredModelId(configured),
               seconds: audio.seconds,
             };
 

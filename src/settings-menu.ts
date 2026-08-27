@@ -9,9 +9,13 @@ import {
 } from "./model-picker.js";
 import { runModelSelection } from "./onboarding.js";
 import {
+  isLocalSettings,
+  isOnlineSettings,
+  settingsForOnline,
   writeSettings,
   type ChineseOutput,
   type MicrophoneSetting,
+  type OnlineTranscribeSettings,
   type TranscribeSettings,
 } from "./settings.js";
 import { displayShortcut } from "./shortcut-core.js";
@@ -39,6 +43,45 @@ function microphoneSummary(microphone: MicrophoneSetting): string {
   if (microphone.type === "system-default") return "System default";
   const duplicate = microphone.occurrence > 0 ? ` · device ${microphone.occurrence + 1}` : "";
   return `${microphone.name}${duplicate}`;
+}
+
+function onlineSummary(settings: OnlineTranscribeSettings): string {
+  return `${settings.backend.model} · ${settings.backend.baseUrl}`;
+}
+
+async function chooseOnlineSettings(
+  ctx: ExtensionContext,
+  current: OnlineTranscribeSettings,
+): Promise<OnlineTranscribeSettings | undefined> {
+  const baseUrl = await ctx.ui.input("Online transcription base URL", current.backend.baseUrl);
+  if (!baseUrl?.trim()) return undefined;
+  const model = await ctx.ui.input("Online transcription model", current.backend.model);
+  if (!model?.trim()) return undefined;
+  const apiKeyEnv = await ctx.ui.input(
+    "API key environment variable (the key itself is never saved)",
+    current.backend.apiKeyEnv,
+  );
+  if (!apiKeyEnv?.trim()) return undefined;
+  try {
+    return settingsForOnline({
+      shortcut: current.shortcut,
+      preferredLanguages: current.preferredLanguages,
+      transcriptionLanguage: current.transcriptionLanguage,
+      chineseOutput: current.chineseOutput,
+      microphone: current.microphone,
+      baseUrl,
+      model,
+      apiKeyEnv,
+    });
+  } catch (error) {
+    ctx.ui.notify(error instanceof Error ? error.message : String(error), "error");
+    return undefined;
+  }
+}
+
+function replaceSettings(target: TranscribeSettings, updated: TranscribeSettings): void {
+  if (isOnlineSettings(updated)) delete (target as { model?: unknown }).model;
+  Object.assign(target, updated);
 }
 
 async function chooseChineseOutput(
@@ -141,7 +184,8 @@ export async function showSettingsMenu(
   registeredShortcut: string,
 ): Promise<boolean> {
   while (true) {
-    const model = getCatalogModel(configured.model.id)!;
+    const local = isLocalSettings(configured);
+    const model = local ? getCatalogModel(configured.model.id) : undefined;
     const micResult = await testMicrophonePermission();
     const theme = ctx.ui.theme;
     let micLine: string;
@@ -161,12 +205,19 @@ export async function showSettingsMenu(
       "Preferred languages",
       preferredLanguagesSummary(configured.preferredLanguages),
     );
-    const modelChoice = settingChoice(theme, "Model", model.name);
-    const languageChoice = settingChoice(
+    const backendChoice = settingChoice(
       theme,
-      "Transcription language",
-      transcriptionLanguageSummary(configured.transcriptionLanguage, model),
+      "Backend",
+      local ? "Local (transcribe.cpp)" : "Online (OpenAI-compatible)",
     );
+    const modelChoice = local && model ? settingChoice(theme, "Model", model.name) : undefined;
+    const languageChoice = local && model
+      ? settingChoice(
+          theme,
+          "Transcription language",
+          transcriptionLanguageSummary(configured.transcriptionLanguage, model),
+        )
+      : undefined;
     const chineseOutputChoice = settingChoice(
       theme,
       "Chinese output",
@@ -189,9 +240,10 @@ export async function showSettingsMenu(
       configured.preferredLanguages.some(isChineseLanguage);
     const choices = [
       ...(showMicFix ? ["⚠ Fix: open macOS microphone settings"] : []),
+      backendChoice,
       preferredLanguagesChoice,
-      modelChoice,
-      languageChoice,
+      ...(modelChoice ? [modelChoice] : []),
+      ...(languageChoice ? [languageChoice] : []),
       ...(showChineseOutput ? [chineseOutputChoice] : []),
       microphoneChoice,
       shortcutChoice,
@@ -204,6 +256,46 @@ export async function showSettingsMenu(
 
     if (choice === "⚠ Fix: open macOS microphone settings") {
       await openMacOSMicrophoneSettings(pi, ctx);
+      continue;
+    }
+    if (choice === backendChoice) {
+      const selected = await ctx.ui.select("Transcription backend", [
+        "Local transcription (on this device)",
+        "Online transcription (OpenAI-compatible)",
+      ]);
+      if (!selected) continue;
+      if (selected === "Online transcription (OpenAI-compatible)") {
+        if (isOnlineSettings(configured)) {
+          const updated = await chooseOnlineSettings(ctx, configured);
+          if (!updated) continue;
+          await writeSettings(updated);
+          replaceSettings(configured, updated);
+          ctx.ui.notify("Online transcription settings saved", "info");
+        } else {
+          const online = settingsForOnline({
+            shortcut: configured.shortcut,
+            preferredLanguages: configured.preferredLanguages,
+            transcriptionLanguage: configured.transcriptionLanguage,
+            chineseOutput: configured.chineseOutput,
+            microphone: configured.microphone,
+          });
+          const updated = await chooseOnlineSettings(ctx, online);
+          if (!updated) continue;
+          await writeSettings(updated);
+          replaceSettings(configured, updated);
+          ctx.ui.notify("Online transcription selected", "info");
+        }
+      } else if (!local) {
+        const changed = await runModelSelection(ctx, {
+          shortcut: configured.shortcut,
+          preferredLanguages: configured.preferredLanguages,
+          transcriptionLanguage: configured.transcriptionLanguage,
+          chineseOutput: configured.chineseOutput,
+          microphone: configured.microphone,
+          continueAfterSelection: true,
+        });
+        if (changed) replaceSettings(configured, changed);
+      }
       continue;
     }
     if (choice === preferredLanguagesChoice) {
@@ -223,7 +315,7 @@ export async function showSettingsMenu(
       ctx.ui.notify("Preferred languages saved", "info");
       continue;
     }
-    if (choice === modelChoice) {
+    if (choice === modelChoice && local) {
       const changed = await runModelSelection(ctx, {
         shortcut: configured.shortcut,
         preferredLanguages: configured.preferredLanguages,
@@ -241,7 +333,7 @@ export async function showSettingsMenu(
       if (changed) Object.assign(configured, changed);
       continue;
     }
-    if (choice === languageChoice) {
+    if (choice === languageChoice && local && model) {
       const transcriptionLanguage = await chooseTranscriptionLanguage(
         ctx,
         model,

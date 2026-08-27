@@ -1,5 +1,8 @@
 import { Deferred } from "./deferred.js";
-import type { TranscribeSettings } from "./settings.js";
+import {
+  isLocalSettings,
+  type TranscribeSettings,
+} from "./settings.js";
 import type {
   DictationStream,
   TranscribeCppBackend,
@@ -54,9 +57,14 @@ type ReusableBackend = Pick<
   ) => Promise<DictationStream | undefined>;
 };
 
-type BackendFactory = (
+export type TranscriptionBackend = ReusableBackend;
+type LegacyBackendFactory = (
   modelPath: string,
 ) => ReusableBackend | Promise<ReusableBackend>;
+export type TranscriptionBackendFactory = (
+  settings: TranscribeSettings,
+) => ReusableBackend | Promise<ReusableBackend>;
+type ConstructorOptions = { createBackend: TranscriptionBackendFactory };
 
 function abortError(signal: AbortSignal): Error {
   return signal.reason instanceof Error ? signal.reason : new Error("Transcription cancelled");
@@ -83,7 +91,7 @@ function transcriptionOptions(
 /** Owns the loaded model and schedules dictation ahead of queued file jobs. */
 export class TranscriptionService {
   private backend: ReusableBackend | undefined;
-  private modelPath: string | undefined;
+  private backendKey: string | undefined;
   private readonly dictationQueue: ReservationState[] = [];
   private readonly fileQueue: TranscriptionJob[] = [];
   private readonly reservationStates = new Set<ReservationState>();
@@ -92,12 +100,38 @@ export class TranscriptionService {
   private shuttingDown = false;
   private readonly shutdownController = new AbortController();
 
+  private readonly createBackend: TranscriptionBackendFactory;
+
+  constructor(createBackend?: LegacyBackendFactory);
+  constructor(options: ConstructorOptions);
   constructor(
-    private readonly createBackend: BackendFactory = async (modelPath) => {
+    createBackendOrOptions?:
+      | LegacyBackendFactory
+      | ConstructorOptions,
+  ) {
+    if (typeof createBackendOrOptions === "function") {
+      // Keep the test and embedding seam that accepted a model path while the
+      // default implementation receives complete settings for backend dispatch.
+      this.createBackend = (settings) => {
+        if (!isLocalSettings(settings)) {
+          throw new Error("The legacy backend factory only supports local transcription");
+        }
+        return createBackendOrOptions(settings.model.path);
+      };
+      return;
+    }
+    this.createBackend = createBackendOrOptions?.createBackend ?? (async (settings) => {
+      if (settings.backend.type === "online") {
+        const { OpenAITranscriptionBackend } = await import("./online-transcription.js");
+        return new OpenAITranscriptionBackend(settings.backend);
+      }
+      if (!isLocalSettings(settings)) {
+        throw new Error(`Unsupported transcription backend: ${settings.backend.type}`);
+      }
       const { TranscribeCppBackend } = await import("./transcription.js");
-      return new TranscribeCppBackend(modelPath);
-    },
-  ) {}
+      return new TranscribeCppBackend(settings.model.path);
+    });
+  }
 
   reserveDictation(settings: TranscribeSettings): DictationReservation {
     if (this.shuttingDown) throw new Error("pi-transcribe is shutting down");
@@ -352,7 +386,7 @@ export class TranscriptionService {
 
     let backend: ReusableBackend;
     try {
-      backend = await this.ensureModel(state.settings.model.path);
+      backend = await this.ensureModel(state.settings);
     } catch (error) {
       if (state.cancelled) {
         this.settleCancelledReservation(state);
@@ -373,7 +407,8 @@ export class TranscriptionService {
 
     // If recording already ended while the model loaded (or while the stream
     // opened), avoid replaying the complete clip through a newly opened stream
-    // and use the batch path.
+    // and use the batch path. Backends without streaming must not accumulate
+    // live chunks while the recording is active.
     if (!state.submitted && backend.startStream) {
       try {
         const stream = await backend.startStream(
@@ -393,6 +428,8 @@ export class TranscriptionService {
         state.streamError = error;
         state.chunks.length = 0;
       }
+    } else if (!state.submitted) {
+      state.streamUnavailable = true;
     }
 
     if (state.cancelled) {
@@ -480,7 +517,7 @@ export class TranscriptionService {
 
     try {
       signal.throwIfAborted();
-      const backend = await this.ensureModel(job.settings.model.path);
+      const backend = await this.ensureModel(job.settings);
       const text = await this.transcribeBatch(backend, job.settings, job.pcm, signal);
       this.settleJob(job, () => job.resolve(text));
     } catch (error) {
@@ -488,23 +525,48 @@ export class TranscriptionService {
     }
   }
 
-  private async ensureModel(modelPath: string): Promise<ReusableBackend> {
-    if (this.backend && this.modelPath === modelPath) {
+  private backendCacheKey(settings: TranscribeSettings): string {
+    const backend = settings.backend as {
+      type: string;
+      provider?: string;
+      baseUrl?: string;
+      endpoint?: string;
+      model?: string;
+      apiKeyEnv?: string;
+    };
+    if (backend.type === "online") {
+      return JSON.stringify([
+        backend.type,
+        backend.provider ?? "openai",
+        backend.baseUrl ?? backend.endpoint ?? "https://api.openai.com/v1",
+        backend.model ?? "",
+        backend.apiKeyEnv ?? "OPENAI_API_KEY",
+      ]);
+    }
+    if (!isLocalSettings(settings)) {
+      throw new Error(`Unsupported transcription backend: ${backend.type}`);
+    }
+    return JSON.stringify([backend.type, settings.model.path]);
+  }
+
+  private async ensureModel(settings: TranscribeSettings): Promise<ReusableBackend> {
+    const key = this.backendCacheKey(settings);
+    if (this.backend && this.backendKey === key) {
       await this.backend.prepare();
       return this.backend;
     }
 
     await this.unloadModel();
-    const backend = await this.createBackend(modelPath);
+    const backend = await this.createBackend(settings);
     this.backend = backend;
-    this.modelPath = modelPath;
+    this.backendKey = key;
     try {
       await backend.prepare();
       return backend;
     } catch (error) {
       if (this.backend === backend) {
         this.backend = undefined;
-        this.modelPath = undefined;
+        this.backendKey = undefined;
       }
       await backend.dispose().catch(() => undefined);
       throw error;
@@ -515,7 +577,7 @@ export class TranscriptionService {
     const backend = this.backend;
     if (!backend) return;
     this.backend = undefined;
-    this.modelPath = undefined;
+    this.backendKey = undefined;
     await backend.dispose();
   }
 
